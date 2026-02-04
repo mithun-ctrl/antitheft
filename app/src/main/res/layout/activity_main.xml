@@ -88,8 +88,20 @@
                             android:textStyle="bold"/>
                     </LinearLayout>
                 </LinearLayout>
+
+                <include
+                    layout="@layout/layout_distance_display"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="20dp" />
             </LinearLayout>
         </androidx.cardview.widget.CardView>
+
+        <include
+            layout="@layout/layout_distance_threshold"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="20dp" />
 
         <TextView
             android:layout_width="wrap_content"

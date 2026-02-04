@@ -25,28 +25,35 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelUuid;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.util.Log;
-import android.view.Window;
 import android.widget.Button;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
-import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Locale;
 import java.util.UUID;
 
 public class MainActivity extends AppCompatActivity {
 
     private static final UUID SERVICE_UUID = UUID.fromString("0000b81d-0000-1000-8000-00805f9b34fb");
-    private static final int RSSI_THRESHOLD = -70;
+    private static final int RSSI_SAMPLE_SIZE = 20;
+    private static final int MEASURED_POWER = -59;
+    private static final double PATH_LOSS_EXPONENT = 3.5;
 
-    private TextView statusText, rssiText;
+    private TextView statusText, rssiText, distanceText, thresholdValueText;
     private Button btnAdvertise, btnMonitor, btnStop;
+    private SeekBar thresholdSeekBar;
     private RecyclerView deviceListRecyclerView;
 
     private BluetoothAdapter bluetoothAdapter;
@@ -61,12 +68,14 @@ public class MainActivity extends AppCompatActivity {
     private boolean isScanning = false;
     private boolean isConnected = false;
     private ToneGenerator toneGenerator;
+    private Vibrator vibrator;
+    private double alertThresholdMeters = 2.0;
+    private final ArrayDeque<Integer> rssiSamples = new ArrayDeque<>();
 
     private static final String[] ANDROID_12_PERMISSIONS = {
             Manifest.permission.BLUETOOTH_SCAN,
             Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.BLUETOOTH_ADVERTISE,
-            Manifest.permission.ACCESS_FINE_LOCATION
+            Manifest.permission.BLUETOOTH_ADVERTISE
     };
 
     private static final String[] OLDER_PERMISSIONS = {
@@ -82,6 +91,9 @@ public class MainActivity extends AppCompatActivity {
 
         statusText = findViewById(R.id.statusText);
         rssiText = findViewById(R.id.rssiText);
+        distanceText = findViewById(R.id.distanceText);
+        thresholdValueText = findViewById(R.id.thresholdValueText);
+        thresholdSeekBar = findViewById(R.id.thresholdSeekBar);
         btnAdvertise = findViewById(R.id.btnAdvertise);
         btnMonitor = findViewById(R.id.btnMonitor);
         btnStop = findViewById(R.id.btnStop);
@@ -90,8 +102,10 @@ public class MainActivity extends AppCompatActivity {
         BluetoothManager bluetoothManager = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         bluetoothAdapter = bluetoothManager.getAdapter();
         toneGenerator = new ToneGenerator(AudioManager.STREAM_ALARM, 100);
+        vibrator = getVibrator();
 
         setupRecyclerView();
+        setupThresholdSlider();
         checkPermissions();
 
         btnAdvertise.setOnClickListener(v -> {
@@ -120,6 +134,36 @@ public class MainActivity extends AppCompatActivity {
         });
         deviceListRecyclerView.setLayoutManager(new LinearLayoutManager(this));
         deviceListRecyclerView.setAdapter(deviceAdapter);
+    }
+
+    private void setupThresholdSlider() {
+        if (thresholdSeekBar == null) {
+            return;
+        }
+        thresholdSeekBar.setMax(40);
+        thresholdSeekBar.setProgress((int) Math.round((alertThresholdMeters - 1) * 10));
+        updateThresholdLabel();
+        thresholdSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                alertThresholdMeters = 1 + (progress / 10.0);
+                updateThresholdLabel();
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+            }
+        });
+    }
+
+    private void updateThresholdLabel() {
+        if (thresholdValueText != null) {
+            thresholdValueText.setText(String.format(Locale.getDefault(), "%.1f m", alertThresholdMeters));
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -227,6 +271,8 @@ public class MainActivity extends AppCompatActivity {
                     statusText.setText("Connected to " + gatt.getDevice().getName());
                     scannedDevices.clear();
                     deviceAdapter.notifyDataSetChanged();
+                    rssiSamples.clear();
+                    distanceText.setText("Calibrating...");
                 });
 
                 startRssiPolling();
@@ -245,13 +291,32 @@ public class MainActivity extends AppCompatActivity {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 runOnUiThread(() -> {
                     rssiText.setText(rssi + " dBm");
-                    if (rssi < RSSI_THRESHOLD) {
-                        triggerAlert("Theft Alert! Distance Exceeded");
-                    }
+                    handleRssiReading(rssi);
                 });
             }
         }
     };
+
+    private void handleRssiReading(int rssi) {
+        rssiSamples.addLast(rssi);
+        if (rssiSamples.size() > RSSI_SAMPLE_SIZE) {
+            rssiSamples.removeFirst();
+        }
+        if (rssiSamples.size() < RSSI_SAMPLE_SIZE) {
+            distanceText.setText("Calibrating...");
+            return;
+        }
+        double avgRssi = 0;
+        for (int sample : rssiSamples) {
+            avgRssi += sample;
+        }
+        avgRssi /= rssiSamples.size();
+        double distance = Math.pow(10d, ((MEASURED_POWER - avgRssi) / (10d * PATH_LOSS_EXPONENT)));
+        distanceText.setText(String.format(Locale.getDefault(), "%.2f m", distance));
+        if (distance > alertThresholdMeters) {
+            triggerAlert("Theft Alert! Distance Exceeded");
+        }
+    }
 
     private final Runnable rssiRunnable = new Runnable() {
         @SuppressLint("MissingPermission")
@@ -271,6 +336,13 @@ public class MainActivity extends AppCompatActivity {
     private void triggerAlert(String message) {
         statusText.setText(message);
         toneGenerator.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 500);
+        if (vibrator != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(500, VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                vibrator.vibrate(500);
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -291,6 +363,8 @@ public class MainActivity extends AppCompatActivity {
         }
         isConnected = false;
         rssiText.setText("-- dBm");
+        distanceText.setText("-- m");
+        rssiSamples.clear();
 
         scannedDevices.clear();
         deviceAdapter.notifyDataSetChanged();
@@ -323,5 +397,15 @@ public class MainActivity extends AppCompatActivity {
         if (!hasPermissions()) {
             ActivityCompat.requestPermissions(this, permissions, 1);
         }
+    }
+
+    private Vibrator getVibrator() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            VibratorManager vibratorManager = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+            if (vibratorManager != null) {
+                return vibratorManager.getDefaultVibrator();
+            }
+        }
+        return (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
     }
 }
